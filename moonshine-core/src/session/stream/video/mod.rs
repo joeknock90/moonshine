@@ -274,13 +274,23 @@ impl VideoStream {
 		let (idr_tx, _idr_rx) = broadcast::channel(1);
 
 		// Stream-reset broadcast channel (client reconnect/resume).
-		let (reset_tx, _reset_rx) = broadcast::channel(1);
+		let (reset_tx, reset_rx) = broadcast::channel(1);
+
+		// Pipeline reset broadcast channel (triggered internally upon receiving PING).
+		let (pipeline_reset_tx, _pipeline_reset_rx) = broadcast::channel(1);
 
 		// Packet channel.
 		let (packet_tx, packet_rx) = mpsc::channel::<ShardBatch>(128);
 
 		// Spawn packet handler — gated behind start_notify.
-		spawn_handle_video_packets(packet_rx, socket, start_notify.clone(), stop.clone());
+		spawn_handle_video_packets(
+			packet_rx,
+			socket,
+			reset_rx,
+			pipeline_reset_tx.clone(),
+			start_notify.clone(),
+			stop.clone(),
+		);
 
 		// Spawn pipeline thread — gated behind start_notify.
 		VideoPipeline::new(
@@ -290,7 +300,7 @@ impl VideoStream {
 			keys_rx,
 			packet_tx,
 			idr_tx.subscribe(),
-			reset_tx.subscribe(),
+			pipeline_reset_tx.subscribe(),
 			stop.clone(),
 			hdr_metadata_tx,
 			start_notify.clone(),
@@ -309,6 +319,8 @@ impl VideoStream {
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<ShardBatch>,
 	socket: UdpSocket,
+	mut reset_rx: broadcast::Receiver<()>,
+	pipeline_reset_tx: broadcast::Sender<()>,
 	start: Arc<Notify>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 ) {
@@ -317,6 +329,7 @@ fn spawn_handle_video_packets(
 
 		let mut buf = [0; 1024];
 		let mut client_address = None;
+		let mut pending_reset = false;
 
 		// Trigger session shutdown if we exit unexpectedly.
 		let _stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
@@ -342,6 +355,12 @@ fn spawn_handle_video_packets(
 					}
 				},
 
+				Ok(()) = reset_rx.recv() => {
+					tracing::debug!("Video packet handler received reset request. Clearing client address and waiting for PING.");
+					client_address = None;
+					pending_reset = true;
+				},
+
 				message = socket.recv_from(&mut buf) => {
 					let (len, address) = match message {
 						Ok((len, address)) => (len, address),
@@ -354,6 +373,11 @@ fn spawn_handle_video_packets(
 					if &buf[..len] == b"PING" {
 						tracing::trace!("Received video stream PING message from {address}.");
 						client_address = Some(address);
+						if pending_reset {
+							tracing::debug!("Client reconnected (PING received). Triggering pipeline reset.");
+							let _ = pipeline_reset_tx.send(());
+							pending_reset = false;
+						}
 					} else {
 						tracing::warn!("Received unknown message on video stream of length {len}.");
 					}
